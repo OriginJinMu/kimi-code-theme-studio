@@ -1,4 +1,4 @@
-/* Kimi Code Theme Studio (kct) v1.0.0
+/* Kimi Code Theme Studio (kct) v1.0.1
  * Clean-room pure-frontend theme & wallpaper engine with zero-dependency drag-and-drop .ktp/.zip theme packs.
  * Author: OriginJinMu
  * License: GNU GPL v3.0 or later
@@ -7,7 +7,7 @@
   if (window.__kctStudioLoaded) return;
   window.__kctStudioLoaded = true;
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const STORAGE_KEY = 'kct.studio.v1';
   const DB_NAME = 'kct-studio-db';
   const DB_STORE = 'packs';
@@ -201,53 +201,65 @@
     return parts.join('/');
   };
 
-  const unzipPack = async (arrayBuffer) => {
-    const bytes = new Uint8Array(arrayBuffer);
-    const view = new DataView(arrayBuffer);
-    // Find EOCD signature (0x06054b50) within last 64KB + 22 bytes
-    const minOff = Math.max(0, bytes.length - 65557);
-    let eocd = -1;
-    for (let i = bytes.length - 22; i >= minOff; i--) {
-      if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-    }
-    if (eocd < 0) throw new Error('不是有效的 .ktp / .zip 压缩包');
+  // Zero-RAM streaming ZIP reader via File.slice() (STORE = zero-copy Blob slice, DEFLATE = DecompressionStream)
+  const unzipPack = async (file) => {
+    const fileSize = file.size;
+    const tailStart = Math.max(0, fileSize - 65557);
+    const tailBuf = await file.slice(tailStart, fileSize).arrayBuffer();
+    const tailBytes = new Uint8Array(tailBuf);
+    const tailView = new DataView(tailBuf);
 
-    const totalEntries = view.getUint16(eocd + 10, true);
-    const cdOffset = view.getUint32(eocd + 16, true);
+    let eocdRel = -1;
+    for (let i = tailBytes.length - 22; i >= 0; i--) {
+      if (tailView.getUint32(i, true) === 0x06054b50) { eocdRel = i; break; }
+    }
+    if (eocdRel < 0) throw new Error('不是有效的 .ktp / .zip 压缩包');
+
+    const totalEntries = tailView.getUint16(eocdRel + 10, true);
+    const cdSize = tailView.getUint32(eocdRel + 12, true);
+    const cdOffset = tailView.getUint32(eocdRel + 16, true);
+    if (cdOffset + cdSize > fileSize) throw new Error('压缩包目录结构已损坏');
+
+    const cdBuf = await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+    const cdBytes = new Uint8Array(cdBuf);
+    const cdView = new DataView(cdBuf);
     const decoder = new TextDecoder('utf-8');
     const files = new Map();
 
-    let ptr = cdOffset;
+    let ptr = 0;
     for (let idx = 0; idx < totalEntries; idx++) {
-      if (ptr + 46 > bytes.length || view.getUint32(ptr, true) !== 0x02014b50) break;
-      const method = view.getUint16(ptr + 10, true);
-      const compSize = view.getUint32(ptr + 20, true);
-      const nameLen = view.getUint16(ptr + 28, true);
-      const extraLen = view.getUint16(ptr + 30, true);
-      const commentLen = view.getUint16(ptr + 32, true);
-      const localOff = view.getUint32(ptr + 42, true);
-      const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+      if (ptr + 46 > cdBytes.length || cdView.getUint32(ptr, true) !== 0x02014b50) break;
+      const method = cdView.getUint16(ptr + 10, true);
+      const compSize = cdView.getUint32(ptr + 20, true);
+      const nameLen = cdView.getUint16(ptr + 28, true);
+      const extraLen = cdView.getUint16(ptr + 30, true);
+      const commentLen = cdView.getUint16(ptr + 32, true);
+      const localOff = cdView.getUint32(ptr + 42, true);
+      const rawName = decoder.decode(cdBytes.subarray(ptr + 46, ptr + 46 + nameLen));
       ptr += 46 + nameLen + extraLen + commentLen;
 
       if (rawName.endsWith('/') || rawName.startsWith('__MACOSX/') || rawName.endsWith('/.DS_Store') || rawName === '.DS_Store') continue;
       const cleanName = safeZipName(rawName);
       if (!cleanName) continue;
-      if (localOff + 30 > bytes.length || view.getUint32(localOff, true) !== 0x04034b50) continue;
+      if (localOff + 30 > fileSize) continue;
 
-      const lNameLen = view.getUint16(localOff + 26, true);
-      const lExtraLen = view.getUint16(localOff + 28, true);
+      const lfhBuf = await file.slice(localOff, localOff + 30).arrayBuffer();
+      const lfhView = new DataView(lfhBuf);
+      if (lfhView.getUint32(0, true) !== 0x04034b50) continue;
+
+      const lNameLen = lfhView.getUint16(26, true);
+      const lExtraLen = lfhView.getUint16(28, true);
       const dataStart = localOff + 30 + lNameLen + lExtraLen;
-      const compSlice = bytes.subarray(dataStart, dataStart + compSize);
+      if (dataStart + compSize > fileSize) continue;
 
-      let data = null;
+      const mime = guessMime(cleanName);
       if (method === 0) {
-        data = compSlice.slice();
+        files.set(cleanName, { blob: file.slice(dataStart, dataStart + compSize, mime), size: compSize });
       } else if (method === 8) {
-        data = await inflateRaw(compSlice);
-      } else {
-        continue;
+        const compBuf = await file.slice(dataStart, dataStart + compSize).arrayBuffer();
+        const inflated = await inflateRaw(new Uint8Array(compBuf));
+        files.set(cleanName, { blob: new Blob([inflated], { type: mime }), size: inflated.length });
       }
-      files.set(cleanName, data);
     }
     return files;
   };
@@ -887,8 +899,7 @@
 
   const importZipPack = async (file) => {
     setStatus(`正在解包资源包「${file.name}」…`);
-    const ab = await file.arrayBuffer();
-    const files = await unzipPack(ab);
+    const files = await unzipPack(file);
     if (files.size === 0) throw new Error('压缩包为空');
 
     // Look for theme.json (either at root or inside a single top-level folder)
@@ -905,7 +916,7 @@
     let manifest = null;
     if (manifestPath) {
       try {
-        manifest = JSON.parse(new TextDecoder('utf-8').decode(files.get(manifestPath)));
+        manifest = JSON.parse(await files.get(manifestPath).blob.text());
       } catch (_) {
         manifest = null;
       }
@@ -915,8 +926,14 @@
       if (!rel || typeof rel !== 'string') return null;
       const clean = safeZipName(rel);
       if (!clean) return null;
-      if (files.has(manifestPrefix + clean)) return { path: manifestPrefix + clean, data: files.get(manifestPrefix + clean) };
-      if (files.has(clean)) return { path: clean, data: files.get(clean) };
+      if (files.has(manifestPrefix + clean)) {
+        const ent = files.get(manifestPrefix + clean);
+        return { path: manifestPrefix + clean, blob: ent.blob, size: ent.size };
+      }
+      if (files.has(clean)) {
+        const ent = files.get(clean);
+        return { path: clean, blob: ent.blob, size: ent.size };
+      }
       return null;
     };
 
@@ -932,12 +949,12 @@
     if (!mediaEntry) {
       const videos = [];
       const images = [];
-      for (const [k, d] of files.entries()) {
-        if (isVideoFile(k)) videos.push({ path: k, data: d });
-        else if (isImageFile(k)) images.push({ path: k, data: d });
+      for (const [k, ent] of files.entries()) {
+        if (isVideoFile(k)) videos.push({ path: k, blob: ent.blob, size: ent.size });
+        else if (isImageFile(k)) images.push({ path: k, blob: ent.blob, size: ent.size });
       }
-      videos.sort((a, b) => b.data.length - a.data.length);
-      images.sort((a, b) => b.data.length - a.data.length);
+      videos.sort((a, b) => b.size - a.size);
+      images.sort((a, b) => b.size - a.size);
       if (videos.length > 0) {
         mediaEntry = videos[0];
         if (!posterEntry && images.length > 0) posterEntry = images[0];
@@ -959,12 +976,13 @@
     const baseName = file.name.replace(/\.(ktp|zip)$/i, '');
     const themeName = String((manifest && manifest.name) || baseName || '导入主题').slice(0, 22);
     const id = 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-    const blob = new Blob([mediaEntry.data], { type: guessMime(mediaEntry.path) });
+    const mime = guessMime(mediaEntry.path);
+    const blob = mediaEntry.blob.type === mime ? mediaEntry.blob : mediaEntry.blob.slice(0, mediaEntry.size, mime);
 
     let thumbDataUrl = '';
     let posterDataUrl = '';
-    if (thumbEntry) thumbDataUrl = await blobToDataUrl(new Blob([thumbEntry.data], { type: guessMime(thumbEntry.path) }));
-    if (posterEntry) posterDataUrl = await blobToDataUrl(new Blob([posterEntry.data], { type: guessMime(posterEntry.path) }));
+    if (thumbEntry) thumbDataUrl = await blobToDataUrl(thumbEntry.blob);
+    if (posterEntry) posterDataUrl = await blobToDataUrl(posterEntry.blob);
 
     if (kind === 'video' && (!thumbDataUrl || !posterDataUrl)) {
       const stills = await captureVideoStills(blob);
@@ -983,7 +1001,7 @@
       anchorY: manifest && Number.isFinite(Number(manifest.anchorY)) ? clamp(manifest.anchorY, 0, 1, 0.5) : 0.5
     };
 
-    await dbPut({ id, name: themeName, kind, blob, thumbDataUrl, posterDataUrl, mime: guessMime(mediaEntry.path), createdAt: Date.now() });
+    await dbPut({ id, name: themeName, kind, blob, thumbDataUrl, posterDataUrl, mime, createdAt: Date.now() });
     library.push(entry);
     state.themeId = 'pack:' + id;
     if (manifest && manifest.preset) applyPresetObject(manifest.preset);
